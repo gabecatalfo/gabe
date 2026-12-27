@@ -15,94 +15,109 @@ pip install gabe
 | Command | Does | Login |
 |---|---|---|
 | `gabe search turbofan` | Find packages | No |
-| `gabe show gabe/turbofan` | Print one package, or `gabe/turbofan@1` for a version | No |
-| `gabe add gabe/turbofan` | Copy a package into `parts/`, or `gabe/turbofan@1` for a version | No |
-| `gabe list` | What was added here, and which parts are newer upstream, edited, or labeled outdated | No |
-| `gabe remove gabe/turbofan` | Delete an added package and its line in `gabe.json`. `--force` if it was edited | No |
-| `gabe init` | Write a starter `manifest.json` in this folder | No |
+| `gabe show gabe/turbofan` | Print one package and its README, or `gabe/turbofan@1` for a version | No |
+| `gabe add gabe/turbofan` | Put a package in this project: its files go in `parts/`, with the packages it is made of, and it is listed in `gabe.json` | No |
+| `gabe pull` | Fetch the parts a `gabe.json` lists, here or in `gabe pull some/folder` | No |
+| `gabe remove gabe/turbofan` | Take a package out of `gabe.json` and delete its folder | No |
+| `gabe list` | The parts here, and which are newer upstream, edited, or flagged | No |
+| `gabe init` | Write a starter `gabe.json` in this folder | No |
+| `gabe build` | Stitch the parts `gabe.json` places into one `part.step` | No |
 | `gabe publish` | Upload this folder as a new version, or `gabe publish some/folder` | Yes |
 | `gabe publish --check` | Say whether it would be accepted, without publishing | Yes |
-| `gabe outdated gianna/coffee-table Use gianna/side-table.` | Label your own package outdated, with why. `--undo` takes it off | Yes |
+| `gabe flag gabe/rc-car needs a new motor mount` | Tell everyone something about your own package. `--clear` takes it off | Yes |
 | `gabe login` | Sign in with Google | |
 | `gabe logout` | End this machine's login | |
 | `gabe whoami` | Print the owner this machine is logged in as | Yes |
 | `gabe --version` | Print the version | |
 
-`search`, `show` and `list` print plain text, or JSON with `--json`.
+`search`, `show` and `list` print plain text, or JSON with `--json`. `add`, `pull` and `remove` will not replace a folder that was edited unless given `--force`.
 
-A version can't be removed, but its author can label the package outdated. The label and its reason then show in `search`, `show` and `list`.
+`add` changes what the project holds. `pull` only fetches what `gabe.json` already says. Running `gabe add` on a package you already have moves it to the latest version.
 
-It works like shadcn: `gabe add` copies the files into your project and they are yours to edit. There is no dependency resolver and there are no version ranges.
+It works like shadcn: the files land in your project and they are yours to edit. There is no dependency resolver and there are no version ranges.
 
 `gabe login` opens gabe.bot in a browser, where a human presses Approve, and waits. Type `q` and press Enter to quit. Run by an agent, with no terminal attached, it prints the link and returns at once: show the link to a person, then run `gabe login` again to finish. The token is then saved locally, readable only by you. `GABE_TOKEN` in the environment is used instead when set.
 
 ## A package
 
-A package is named `owner/name`, such as `gianna/coffee-table`. One immutable version holds three files:
+A package is a folder named `owner/name`, such as `gianna/coffee-table`. One immutable version holds:
 
-- **`part.step`**: the result, readable by any CAD tool.
-- **`source.*`**: the script that generates it, in any language (Partdown, build123d, ...).
-- **`manifest.json`**: what the publisher says about it. This is what search indexes.
+| File | Holds | Needed |
+|---|---|---|
+| `gabe.json` | Name and description, and for an assembly the parts it places | Yes |
+| `part.step` | The shape, in millimeters, readable by any CAD tool | Yes |
+| `README.md` | Everything a reader of the shape can't work out: what it mates with, which holes are threaded, what to make it from | No |
+| `source.*` | The one file `part.step` was made from, in any language | No |
 
 ```json
 {
   "name": "gianna/coffee-table",
   "version": 3,
   "description": "Coffee table, 1100 x 600 mm and 420 mm tall, with a slatted lower shelf.",
-  "changed": "Raised the shelf from 100 mm to 120 mm.",
-  "kind": "made",
-  "units": "mm",
-  "source": "build123d",
-  "interfaces": [
-    { "name": "leg", "type": "m8-insert" }
+  "changed": "Raised the shelf from 100 mm to 120 mm."
+}
+```
+
+That is the whole of `gabe.json` for a single part. It holds only what the shape can't say, and anything longer goes in the README.
+
+Versions are whole numbers assigned by the server. Every version after the first says what changed in one sentence. After publishing, `gabe` writes the new version into `gabe.json` and clears `changed` for next time.
+
+`parent` appears only on a fork, and is never written by hand. When a package started as someone else's, as when `alex/coffee-table` was made from `gianna/coffee-table@1`, the parent records the original.
+
+A published version is permanent: it can't be changed or removed, only followed by a new version. Its author can flag the package with one sentence, such as "use gianna/side-table instead", which then shows in `search`, `show` and `list`. Each file's SHA-256 is fixed when it is published, the storage refuses an upload that doesn't match it, and every download is checked against it.
+
+## An assembly
+
+An assembly is a package whose `gabe.json` places other packages. It has no source file: `gabe build` writes its `part.step` from the parts.
+
+```json
+{
+  "name": "gabe/rc-car",
+  "description": "Radio-controlled car, 300 mm long, rear motor.",
+  "parts": [
+    { "part": "gabe/rc-chassis@1", "at": [0, 0, 45] },
+    { "part": "gabe/rc-wheel@2", "at": [110, 80, 42] },
+    { "part": "gabe/rc-wheel@2", "at": [110, -80, 42], "rotate": [0, 0, 180] }
   ]
 }
 ```
 
-Versions are whole numbers assigned by the server. Every version after the first says what changed in one sentence, and the server flags any version whose interfaces differ from the one before.
+- **`part`** is a package at one version.
+- **`at`** is where the part's origin goes, in millimeters.
+- **`rotate`** turns the part first, in degrees about X, then Y, then Z.
+- **List a part once for each place it goes.** A project holds one version of a package.
 
-`parent` appears only on a fork, and is never written by hand. When a package started as someone else's, as when `alex/coffee-table` was made from `gianna/coffee-table@1`, the parent records the original.
+Each part keeps the same shape of folder, so assemblies nest:
+
+```
+rc-car/
+├── gabe.json                  places the chassis and the wheels
+├── part.step                  the finished car, written by gabe build
+└── parts/gabe/
+    ├── rc-chassis/            gabe.json, part.step, source.py
+    └── rc-wheel/
+        ├── gabe.json          places the tire and the rim
+        ├── part.step          the finished wheel
+        └── parts/gabe/        only after gabe pull in this folder
+            ├── rc-tire/
+            └── rc-rim/
+```
+
+Fetching goes one level at a time. `gabe add gabe/rc-car` brings the car and the packages it places. The wheel arrives finished, as one `part.step`. To change the wheel, run `gabe pull` in its folder and its tire and rim appear.
+
+A change climbs the same way, one owner at a time. When tire 2 is published, `gabe list` in the wheel says `newer: @2`. The wheel's owner runs `gabe add gabe/rc-tire` and `gabe publish`, and the car's owner then does the same with the wheel.
+
+`gabe build` copies each part's STEP file in whole and adds where each one sits. It moves no geometry and checks nothing: parts that overlap are not detected. `gabe publish` runs it first.
+
+`folder` in `gabe.json` puts packages somewhere other than `parts/`. It stays on your machine and is not published.
+
+## Publishing
+
+To publish your own design, run `gabe init`, fill in the description, put `part.step` beside it and run `gabe publish`. A new version of a package you already published needs `changed`.
+
+To publish your edit of someone else's part, change `name` in its `gabe.json` to your own `owner/name`, set `changed`, and run `gabe publish parts/gianna/coffee-table`. The original becomes its parent.
 
 The registry publishes its own packages under `gabe/`, such as `gabe/turbofan`.
-
-## A project
-
-```
-living-room/
-├── gabe.json                 ← what was pulled
-├── main.partdown             ← your own design
-└── parts/                    ← where gabe add puts packages, set by "folder"
-    ├── gabe/
-    │   └── turbofan/
-    │       ├── manifest.json
-    │       ├── part.step
-    │       └── source.py
-    └── gianna/
-        └── coffee-table/
-            ├── manifest.json
-            ├── part.step
-            └── source.py
-```
-
-`gabe.json` is written by `gabe add`. It records what was pulled, so the next agent knows where each part came from. The one line to edit by hand is `folder`, to have packages land somewhere other than `parts/`.
-
-```json
-{
-  "folder": "parts",
-  "parts": {
-    "gabe/turbofan":       { "version": 1, "sha256": "41ab..." },
-    "gianna/coffee-table": { "version": 3, "sha256": "9f2c..." }
-  }
-}
-```
-
-The hash covers every file in the part's folder. If the files no longer match it, the part has been edited, and `gabe add` will not overwrite it.
-
-A published version is permanent: it can't be changed or removed, only followed by a new version. Each file's SHA-256 is fixed when it is published, the storage refuses an upload that doesn't match it, and `gabe add` checks every download against it.
-
-To publish your own design, put `manifest.json`, `part.step` and one `source.*` file in a folder and run `gabe publish` there. Leave `version` out: the server assigns it. A new version of a package you already published needs `changed`.
-
-To publish your edit of someone else's part, change `name` in its manifest to your own `owner/name`, set `changed`, and run `gabe publish parts/gianna/coffee-table`. The original becomes its parent.
 
 ## Limits
 
@@ -112,10 +127,10 @@ Everything one person writes and another agent reads is capped.
 |---|---|---|
 | Owner | 32 | lowercase letters, digits, single hyphens; starts with a letter. Site page names like `login` are reserved |
 | Part name | 64 | same |
-| Description, `changed` | 200 | plain text, one line |
-| Interface name and type, `source` | 64 | same, but may start with a digit |
+| Description, `changed`, a flag | 200 | plain text, one line |
+| `gabe.json` | 256 KB, 2,000 placements | no other fields are accepted |
 | `part.step` | 64 MB | |
-| `source.*` | 1 MB | one file, with a short lowercase extension |
+| `README.md`, `source.*` | 1 MB each | one source file, with a short lowercase extension |
 
 ## Developing
 
@@ -147,7 +162,7 @@ go test ./...
 
 ## Releasing
 
-`gabe` is a Go binary packed into Python wheels. Raise `VERSION` in `build_wheels.py`, then build the wheels and upload them to PyPI:
+`gabe` is a Go binary packed into Python wheels. Raise `version` in `main.go`, then build the wheels and upload them to PyPI:
 
 ```bash
 python3 build_wheels.py --upload

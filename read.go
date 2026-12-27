@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"strings"
@@ -22,7 +23,13 @@ func show(c *client, names []string, asJSON bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return c.read(path, "", asJSON, out)
+	if err := c.read(path, "", asJSON, out); err != nil || asJSON {
+		return err
+	}
+	if _, readme, err := c.do("GET", c.url+path+"/README.md", nil, nil, 1<<20); err == nil {
+		fmt.Fprintf(out, "\nREADME.md, as its author wrote it:\n\n%s\n", strings.TrimSpace(string(readme)))
+	}
+	return nil
 }
 
 func packagePath(name string) (string, error) {

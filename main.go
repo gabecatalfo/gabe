@@ -7,34 +7,40 @@ import (
 	"strings"
 )
 
-const version = "0.0.7"
+const version = "0.0.8"
 
 const usage = `gabe: the package registry for physical objects
 
   gabe search <words>        find packages
   gabe show <owner/name>     print one package, or owner/name@3 for a version
-  gabe add <owner/name>      copy a package into parts/, or owner/name@3
-  gabe list                  what was added here, and what is newer, edited or outdated
-  gabe remove <owner/name>   delete an added package (--force if it was edited)
 
-  gabe init                  write a starter manifest.json here
+  gabe add <owner/name>      put a package in this project: it goes in parts/ with the
+                             packages it is made of, and into gabe.json. Or owner/name@3
+  gabe pull [folder]         fetch the parts a gabe.json lists (default: the one here)
+  gabe remove <owner/name>   take a package out of gabe.json and delete its folder
+  gabe list                  the parts here, and what is newer, edited or flagged
+
+  gabe init                  write a starter gabe.json here, and say what a package holds
+  gabe build [folder]        stitch the parts gabe.json places into one part.step
   gabe publish [folder]      upload a folder as a new version (default: here)
   gabe publish --check       say whether it would be accepted, without publishing
-  gabe outdated <owner/name> <why>   label your package outdated (--undo takes it off)
+  gabe flag <owner/name> <sentence>   tell everyone something about your package,
+                             such as "needs a new motor mount" (--clear takes it off)
 
   gabe login                 sign in, to publish
   gabe logout                end this machine's login
   gabe whoami                print the owner this machine is logged in as
   gabe --version             print this version
 
-search, show and list print JSON with --json.
+search, show and list print JSON with --json. add, pull and remove will not
+replace a folder that was edited unless given --force.
 `
 
 func main() {
 	args := os.Args[1:]
 	flags := map[string]bool{}
 	args = slices.DeleteFunc(args, func(arg string) bool {
-		known := slices.Contains([]string{"--json", "--check", "--force", "--undo"}, arg)
+		known := slices.Contains([]string{"--json", "--check", "--force", "--clear"}, arg)
 		flags[arg] = flags[arg] || known
 		return known
 	})
@@ -43,7 +49,7 @@ func main() {
 			fmt.Print(usage)
 			return
 		}
-		if strings.HasPrefix(arg, "-") && args[0] != "outdated" {
+		if strings.HasPrefix(arg, "-") && args[0] != "flag" {
 			fmt.Fprintf(os.Stderr, "gabe: there is no option %s. Run gabe help for the list\n", arg)
 			os.Exit(2)
 		}
@@ -59,17 +65,25 @@ func main() {
 	case "show":
 		err = show(newClient(), rest, flags["--json"], os.Stdout)
 	case "add":
-		err = add(newClient(), rest, os.Stdout)
+		err = add(newClient(), rest, flags["--force"], os.Stdout)
+	case "pull":
+		err = pull(newClient(), rest, flags["--force"], os.Stdout)
 	case "list":
 		err = list(newClient(), flags["--json"], os.Stdout)
 	case "remove":
-		err = remove(rest, flags["--force"], os.Stdout)
+		err = remove(newClient(), rest, flags["--force"], os.Stdout)
 	case "init":
-		err = initManifest(newClient(), os.Stdout)
+		err = initProject(newClient(), os.Stdout)
+	case "build":
+		dir := "."
+		if len(rest) > 0 {
+			dir = rest[0]
+		}
+		err = build(dir, os.Stdout)
 	case "publish":
 		err = publish(newClient(), rest, flags["--check"], os.Stdout)
-	case "outdated":
-		err = outdated(newClient(), rest, flags["--undo"], os.Stdout)
+	case "flag":
+		err = flag(newClient(), rest, flags["--clear"], os.Stdout)
 	case "login":
 		info, _ := os.Stdout.Stat()
 		watched := info != nil && info.Mode()&os.ModeCharDevice != 0
