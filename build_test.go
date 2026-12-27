@@ -41,7 +41,7 @@ func TestBuild(t *testing.T) {
 		{"part": "gabe/wheel@2", "at": [110, -80, 42], "rotate": [0, 0, 180]}]}`)
 
 	var out bytes.Buffer
-	if err := build(dir, &out); err != nil {
+	if err := build(dir, true, &out); err != nil {
 		t.Fatal(err)
 	}
 	built, _ := os.ReadFile(dir + "/part.step")
@@ -66,11 +66,11 @@ func TestBuild(t *testing.T) {
 	}
 
 	write("/gabe.json", `{"parts": [{"part": "gabe/wheel@3"}]}`)
-	if err := build(dir, &out); err == nil || !strings.Contains(err.Error(), "version 2 is on disk") {
+	if err := build(dir, true, &out); err == nil || !strings.Contains(err.Error(), "version 2 is on disk") {
 		t.Errorf("a part on disk at another version: %v", err)
 	}
 	write("/gabe.json", `{"parts": [{"part": "gabe/missing@1"}]}`)
-	if err := build(dir, &out); err == nil || !strings.Contains(err.Error(), "Run gabe pull") {
+	if err := build(dir, true, &out); err == nil || !strings.Contains(err.Error(), "Run gabe pull") {
 		t.Errorf("a missing part: %v", err)
 	}
 }

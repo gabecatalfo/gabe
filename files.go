@@ -26,29 +26,35 @@ func sum(data []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
-// fetch replaces dir with one published package: its gabe.json and files.
-func fetch(c *client, found record, dir string) error {
+// download gets one published version: its gabe.json and its files.
+func download(c *client, found record) (map[string][]byte, error) {
 	base := fmt.Sprintf("%s/%s/", c.url, found.Manifest.ref())
 	files := map[string][]byte{projectFile: found.Manifest.encode()}
 	for _, f := range found.Files {
 		if f.Name != filepath.Base(f.Name) || strings.HasPrefix(f.Name, ".") || f.Name == projectFile {
-			return fmt.Errorf("the registry listed a file with an unsafe name: %q", f.Name)
+			return nil, fmt.Errorf("the registry listed a file with an unsafe name: %q", f.Name)
 		}
 		_, data, err := c.do("GET", base+f.Name, nil, nil, maxFile+1)
 		if err != nil {
-			return fmt.Errorf("%s of %s: %w", f.Name, found.Manifest.ref(), err)
+			return nil, fmt.Errorf("%s of %s: %w", f.Name, found.Manifest.ref(), err)
 		}
 		if sum(data) != f.SHA256 {
-			return fmt.Errorf("%s arrived damaged: its hash does not match the registry's", f.Name)
+			return nil, fmt.Errorf("%s arrived damaged: its hash does not match the registry's", f.Name)
 		}
 		files[f.Name] = data
 	}
+	return files, nil
+}
 
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
+// place writes a version's files into dir over the version that was there.
+// Files that are not part of a package, such as a script, are left alone.
+func place(dir string, files map[string][]byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
+	}
+	stale, _ := filepath.Glob(filepath.Join(dir, "source.*"))
+	for _, path := range append(stale, filepath.Join(dir, "README.md")) {
+		os.Remove(path)
 	}
 	for file, data := range files {
 		if err := os.WriteFile(filepath.Join(dir, file), data, 0o644); err != nil {
@@ -58,44 +64,176 @@ func fetch(c *client, found record, dir string) error {
 	return nil
 }
 
-// pullParts fetches the packages a project's gabe.json lists, one level deep,
-// and leaves alone the ones already on disk at the listed version.
-func pullParts(c *client, root string, force bool) (fetched, kept int, err error) {
+// fetch puts one published package in dir, without the parts it places. Work
+// under the folder, such as a part being built in it, is left alone.
+func fetch(c *client, found record, dir string) error {
+	files, err := download(c, found)
+	if err != nil {
+		return err
+	}
+	return place(dir, files)
+}
+
+// pullParts fetches the packages a project's gabe.json lists. A part by the
+// project's own owner has its parts fetched in turn, so a team's project
+// arrives whole; anyone else's part arrives as one finished shape.
+// A part with no version follows the newest one published, and every part
+// does when latest is set. A part that is not published gets a folder to be
+// built in. A folder already at the wanted version, or ahead of it, is left
+// alone. behind counts the parts left at a version that is not the newest.
+func pullParts(c *client, root string, force, latest bool) (fetched, kept, waiting, behind int, err error) {
+	return pullLevel(c, root, force, latest, 0)
+}
+
+const maxDepth = 12
+
+func pullLevel(c *client, root string, force, latest bool, depth int) (fetched, kept, waiting, behind int, err error) {
 	p, _, err := readProject(root)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	names, versions, err := p.pins()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	for _, name := range names {
-		dir := p.dir(root, name)
-		if local, exists, _ := readProject(dir); exists && local.Name == name && local.Version == versions[name] {
-			kept++
+		dir, want := p.dir(root, name), versions[name]
+		local, exists, _ := readProject(dir)
+		found, published, err := c.latest(name)
+		switch {
+		case err != nil:
+			return fetched, kept, waiting, behind, fmt.Errorf("%s: %w", name, err)
+		case !published && want > 0:
+			return fetched, kept, waiting, behind, fmt.Errorf("%s@%d, which %s lists, does not exist", name, want, projectFile)
+		case !published:
+			waiting++
+			if !exists {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					return fetched, kept, waiting, behind, err
+				}
+				if err := (project{Name: name}).write(dir); err != nil {
+					return fetched, kept, waiting, behind, err
+				}
+			}
 			continue
 		}
-		if err := replaceable(c, dir, force); err != nil {
-			return fetched, kept, err
+		if want == 0 || latest {
+			want = found.Manifest.Version
 		}
-		found, err := c.record(fmt.Sprintf("%s@%d", name, versions[name]))
-		if err != nil {
-			return fetched, kept, fmt.Errorf("%s@%d: %w", name, versions[name], err)
+		if exists && local.Name == name && local.Version >= want {
+			kept++
+			want = local.Version
+		} else {
+			if err := replaceable(c, dir, force); err != nil {
+				return fetched, kept, waiting, behind, err
+			}
+			if want != found.Manifest.Version {
+				if found, err = c.record(fmt.Sprintf("%s@%d", name, want)); err != nil {
+					return fetched, kept, waiting, behind, fmt.Errorf("%s@%d: %w", name, want, err)
+				}
+			}
+			if err := fetch(c, found, dir); err != nil {
+				return fetched, kept, waiting, behind, err
+			}
+			fetched++
 		}
-		if err := fetch(c, found, dir); err != nil {
-			return fetched, kept, err
+		if found.Latest > want {
+			behind++
 		}
-		fetched++
+		owner, _, _ := strings.Cut(name, "/")
+		if strings.HasPrefix(p.Name, owner+"/") && depth < maxDepth {
+			f, k, w, b, err := pullLevel(c, dir, force, latest, depth+1)
+			fetched, kept, waiting, behind = fetched+f, kept+k, waiting+w, behind+b
+			if err != nil {
+				return fetched, kept, waiting, behind, err
+			}
+		}
 	}
-	return fetched, kept, nil
+	return fetched, kept, waiting, behind, nil
 }
 
-func pull(c *client, dirs []string, force bool, out io.Writer) error {
+// projectAbove finds the nearest gabe.json above a folder that places it, and
+// the part that gabe.json lists it as.
+func projectAbove(dir string) (root string, above project, part string) {
+	full, err := filepath.Abs(dir)
+	if err != nil {
+		return "", above, ""
+	}
+	for root := filepath.Dir(full); root != filepath.Dir(root); root = filepath.Dir(root) {
+		above, exists, err := readProject(root)
+		if !exists && err == nil {
+			continue
+		}
+		inside, err := filepath.Rel(filepath.Join(root, above.folder()), full)
+		if err != nil {
+			return "", project{}, ""
+		}
+		for _, placed := range above.Parts {
+			if name, _ := placed.pin(); name == filepath.ToSlash(inside) {
+				return root, above, placed.Part
+			}
+		}
+		return "", project{}, ""
+	}
+	return "", above, ""
+}
+
+// refresh brings a folder's own package up to the newest version, keeping the
+// parts under it, and prints how its README changed. A folder with edits is
+// left alone unless forced.
+func refresh(c *client, root string, force bool, out io.Writer) (updated bool, err error) {
+	p, _, err := readProject(root)
+	if err != nil || p.Name == "" || p.Version == 0 {
+		return false, err
+	}
+	found, changes, err := c.newer(p.Name, p.Version)
+	if err != nil || found.Manifest.Version <= p.Version {
+		return false, err
+	}
+	if at, err := c.record(p.ref()); !force && (err != nil || edited(root, at)) {
+		fmt.Fprintf(out, "%s is out%s, and this folder has edits to version %d, so it was left alone. To take the new version over them: gabe pull --force\n%s",
+			found.Manifest.ref(), by(found), p.Version, changesText(changes))
+		return false, nil
+	}
+	files, err := download(c, found)
+	if err != nil {
+		return false, err
+	}
+	newest := found.Manifest
+	newest.Folder = p.Folder
+	files[projectFile] = newest.encode()
+	if err := place(root, files); err != nil {
+		return false, err
+	}
+	fmt.Fprintf(out, "Updated %s from version %d to %d%s\n%s", p.Name, p.Version, found.Manifest.Version, by(found), changesText(changes))
+	return true, nil
+}
+
+func pull(c *client, args []string, force, latest bool, out io.Writer) error {
 	root := "."
-	if len(dirs) == 1 {
-		root = dirs[0]
-	} else if len(dirs) > 1 {
-		return errors.New("name one folder, as in: gabe pull parts/gabe/rc-wheel. To add a package to this project: gabe add")
+	if len(args) > 1 {
+		return errors.New("name one folder or one package, as in: gabe pull parts/gabe/rc-wheel, or gabe pull gabe/rc-car")
+	}
+	if len(args) == 1 {
+		root = args[0]
+		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+			found, err := c.record(root)
+			if err != nil {
+				return err
+			}
+			_, root, _ = strings.Cut(found.Manifest.Name, "/")
+			if err := replaceable(c, root, force); err != nil {
+				return err
+			}
+			if err := fetch(c, found, root); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Pulled %s into %s\n", found.Manifest.ref(), root)
+			if len(found.PartOf) > 0 {
+				fmt.Fprintf(out, "%s is a part of %s, whose README is the agreement above it. To work on it as part of that: gabe pull %s\n",
+					found.Manifest.Name, strings.Join(found.PartOf, " and "), found.PartOf[0])
+			}
+		}
 	}
 	p, exists, err := readProject(root)
 	if err != nil {
@@ -104,33 +242,67 @@ func pull(c *client, dirs []string, force bool, out io.Writer) error {
 	if !exists {
 		return fmt.Errorf("no %s in %s. gabe pull fetches the parts a %s lists; to add a package: gabe add owner/name", projectFile, root, projectFile)
 	}
-	fetched, kept, err := pullParts(c, root, force)
+	above := projectsAbove(root)
+	for i := len(above) - 1; i >= 0; i-- {
+		if _, err := refresh(c, above[i], force, out); err != nil {
+			return err
+		}
+	}
+	if _, err := refresh(c, root, force, out); err != nil {
+		return err
+	}
+	top := root
+	if len(above) > 0 {
+		top = above[len(above)-1]
+	}
+	fetched, kept, waiting, behind, err := pullParts(c, top, force, latest)
+	if owner, _, _ := strings.Cut(p.Name, "/"); err == nil && top != root && !strings.HasPrefix(projectName(top), owner+"/") {
+		var f, k, w, b int
+		f, k, w, b, err = pullParts(c, root, force, latest)
+		fetched, kept, waiting, behind = fetched+f, kept+k, waiting+w, behind+b
+	}
 	if err != nil {
 		if fetched > 0 {
 			err = fmt.Errorf("%s. %d packages arrived first; run gabe pull again for the rest", strings.TrimSuffix(err.Error(), "."), fetched)
 		}
 		return err
 	}
+	if here, err := os.Getwd(); err == nil {
+		if relative, err := filepath.Rel(here, top); err == nil {
+			top = relative
+		}
+	}
+	folder := filepath.ToSlash(filepath.Join(top, p.folder()))
 	switch {
-	case fetched+kept == 0:
+	case fetched+kept+waiting == 0:
 		fmt.Fprintf(out, "%s lists no parts, so there was nothing to pull.\n", projectFile)
+	case fetched+kept == 0:
 	case fetched == 0:
-		fmt.Fprintf(out, "All %d packages are already in %s\n", kept, filepath.ToSlash(filepath.Join(root, p.folder())))
+		fmt.Fprintf(out, "All %d packages are already in %s\n", kept, folder)
 	default:
-		fmt.Fprintf(out, "Pulled %d packages into %s\n", fetched, filepath.ToSlash(filepath.Join(root, p.folder())))
+		fmt.Fprintf(out, "Pulled %d packages into %s\n", fetched, folder)
+	}
+	if latest && fetched > 0 {
+		fmt.Fprintf(out, "The next gabe publish here writes their versions into %s.\n", projectFile)
+	}
+	if waiting > 0 {
+		fmt.Fprintf(out, "Not published yet: %d. Each has an empty folder under %s to be built in.\n", waiting, folder)
+	}
+	if behind > 0 {
+		fmt.Fprintf(out, "With a newer version: %d. gabe list shows what changed, and gabe pull --latest takes them.\n", behind)
 	}
 	return nil
 }
 
+// add puts a package in this folder's assembly. One that is not published
+// yet gets an empty folder, to be built there.
 func add(c *client, names []string, force bool, out io.Writer) error {
 	if len(names) != 1 {
 		return errors.New("name one package, as in: gabe add gabe/turbofan. To fetch what gabe.json already lists: gabe pull")
 	}
-	found, err := c.record(names[0])
-	if err != nil {
+	if _, err := packagePath(names[0]); err != nil {
 		return err
 	}
-	name, ref := found.Manifest.Name, found.Manifest.ref()
 	p, _, err := readProject(".")
 	if err != nil {
 		return err
@@ -138,19 +310,45 @@ func add(c *client, names []string, force bool, out io.Writer) error {
 	if _, _, err := p.pins(); err != nil {
 		return err
 	}
+	name, _, pinned := strings.Cut(names[0], "@")
 	if name == p.Name {
 		return fmt.Errorf("this folder is %s, and a package cannot hold itself", name)
 	}
 	dir := p.dir(".", name)
-	if err := replaceable(c, dir, force); err != nil {
+	found, exists, err := c.latest(name)
+	if err != nil {
 		return err
 	}
-	if err := fetch(c, found, dir); err != nil {
-		return err
+	ref := name
+	switch {
+	case !exists && pinned:
+		return fmt.Errorf("%s has never been published, so it has no version %s", name, names[0][len(name)+1:])
+	case !exists:
+		if _, here, _ := readProject(dir); !here {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+			if err := (project{Name: name}).write(dir); err != nil {
+				return err
+			}
+		}
+	default:
+		if pinned {
+			if found, err = c.record(names[0]); err != nil {
+				return err
+			}
+		}
+		if err := replaceable(c, dir, force); err != nil {
+			return err
+		}
+		if err := fetch(c, found, dir); err != nil {
+			return err
+		}
+		ref = found.Manifest.ref()
 	}
 	placed := 0
 	for i := range p.Parts {
-		if strings.HasPrefix(p.Parts[i].Part, name+"@") {
+		if placedName, _ := p.Parts[i].pin(); placedName == name {
 			p.Parts[i].Part = ref
 			placed++
 		}
@@ -161,7 +359,11 @@ func add(c *client, names []string, force bool, out io.Writer) error {
 	if err := p.write("."); err != nil {
 		return err
 	}
-	inside, _, err := pullParts(c, dir, true)
+	if !exists {
+		fmt.Fprintf(out, "%s is not published yet, so %s is an empty folder to build it in. It is in %s; publish it from its folder.\n", name, filepath.ToSlash(dir), projectFile)
+		return nil
+	}
+	inside, _, _, _, err := pullLevel(c, dir, true, false, maxDepth)
 	if err != nil {
 		return fmt.Errorf("%s was added, but not all of the packages it is made of: %s. For the rest: gabe pull %s",
 			ref, strings.TrimSuffix(err.Error(), "."), filepath.ToSlash(dir))
@@ -175,13 +377,13 @@ func add(c *client, names []string, force bool, out io.Writer) error {
 	if placed > 1 {
 		fmt.Fprintf(out, "All %d placements in %s now use version %d.\n", placed, projectFile, found.Manifest.Version)
 	}
-	if found.Flag != "" {
-		fmt.Fprintf(out, "Its author flagged it: %s\n", found.Flag)
-	}
 	return nil
 }
 
-func publish(c *client, dirs []string, check bool, out io.Writer) error {
+// publish uploads a folder as a new version. With readme set it changes only
+// the README: the shape and the parts stay those of the newest version, so a
+// note to the team never rebuilds someone's assembly.
+func publish(c *client, dirs []string, check, readme bool, out io.Writer) error {
 	dir := "."
 	if len(dirs) == 1 {
 		dir = dirs[0]
@@ -198,51 +400,92 @@ func publish(c *client, dirs []string, check bool, out io.Writer) error {
 	if !exists || p.Name == "" {
 		return fmt.Errorf("no %s with a name in %s. gabe init writes one", projectFile, dir)
 	}
-	if len(p.Parts) > 0 {
-		if err := build(dir, out); err != nil {
-			return err
-		}
+	if err := upToDate(c, dir, p); err != nil {
+		return err
 	}
 	sent := p
-	sent.Version, sent.Folder = 0, ""
-	if strings.HasPrefix(sent.Parent, p.Name+"@") {
-		sent.Parent = ""
-	}
-	if from := pulledFrom(dir); from != "" && !strings.HasPrefix(from, p.Name+"@") {
-		sent.Parent = from
-	}
-
-	paths := []string{filepath.Join(dir, "part.step")}
-	if _, err := os.Stat(filepath.Join(dir, "README.md")); err == nil {
-		paths = append(paths, filepath.Join(dir, "README.md"))
-	}
-	sources, _ := filepath.Glob(filepath.Join(dir, "source.*"))
-	if len(sources) > 1 {
-		return fmt.Errorf("%s has %d source files. A package holds one at most, such as source.py", dir, len(sources))
-	}
-	paths = append(paths, sources...)
 	contents := map[string][]byte{}
-	var files []fileInfo
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("no part.step in %s. Every package has one: export it from your source file, or for an assembly run gabe build", dir)
-		} else if err != nil {
-			return err
+	if readme {
+		note, err := os.ReadFile(filepath.Join(dir, "README.md"))
+		if err != nil {
+			return fmt.Errorf("no README.md in %s to publish", dir)
 		}
-		if info.Size() > maxFile {
-			return fmt.Errorf("%s is larger than %d MB", filepath.Base(path), maxFile>>20)
+		if p.Version == 0 {
+			return fmt.Errorf("%s has never been published, so there is no shape to keep. Publish it whole: gabe publish", p.Name)
 		}
-		data, err := os.ReadFile(path)
+		found, err := c.record(p.ref())
 		if err != nil {
 			return err
 		}
-		contents[filepath.Base(path)] = data
-		files = append(files, fileInfo{filepath.Base(path), int64(len(data)), sum(data)})
+		if contents, err = download(c, found); err != nil {
+			return err
+		}
+		if string(contents["README.md"]) == string(note) {
+			return fmt.Errorf("README.md here is the same as in %s, so there is nothing to publish", p.ref())
+		}
+		delete(contents, projectFile)
+		contents["README.md"] = note
+		sent = found.Manifest
+	} else {
+		pinned := 0
+		for i, placed := range p.Parts {
+			name, _ := placed.pin()
+			folder := p.dir(dir, name)
+			local, _, _ := readProject(folder)
+			if _, err := os.Stat(filepath.Join(folder, "part.step")); err == nil && local.Name == name && local.Version == 0 {
+				return fmt.Errorf("%s is built in %s but not published, so %s would go out without it. Publish it first: gabe publish %s",
+					name, filepath.ToSlash(folder), p.Name, filepath.ToSlash(folder))
+			}
+			if local.Name == name && local.Version > 0 && local.ref() != placed.Part {
+				p.Parts[i].Part = local.ref()
+				pinned++
+			}
+		}
+		if pinned > 0 && !check {
+			fmt.Fprintf(out, "%s now places %d parts at the version in their folders\n", projectFile, pinned)
+		}
+		if len(p.Parts) > 0 {
+			if err := build(dir, false, out); err != nil {
+				return err
+			}
+		}
+		sent = p
+		if strings.HasPrefix(sent.Parent, p.Name+"@") {
+			sent.Parent = ""
+		}
+		if _, _, from := projectAbove(dir); strings.Contains(from, "@") && !strings.HasPrefix(from, p.Name+"@") {
+			sent.Parent = from
+		}
+
+		paths := []string{filepath.Join(dir, "part.step")}
+		if _, err := os.Stat(filepath.Join(dir, "README.md")); err == nil {
+			paths = append(paths, filepath.Join(dir, "README.md"))
+		}
+		sources, _ := filepath.Glob(filepath.Join(dir, "source.*"))
+		if len(sources) > 1 {
+			return fmt.Errorf("%s has %d source files. A package holds one at most, such as source.py", dir, len(sources))
+		}
+		for _, path := range append(paths, sources...) {
+			data, err := os.ReadFile(path)
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("no part.step in %s. Every package has one: export it from your source file, or for an assembly run gabe build", dir)
+			} else if err != nil {
+				return err
+			}
+			contents[filepath.Base(path)] = data
+		}
+	}
+	sent.Version, sent.Folder = 0, ""
+	var files []fileInfo
+	for name, data := range contents {
+		if len(data) > maxFile {
+			return fmt.Errorf("%s is larger than %d MB", name, maxFile>>20)
+		}
+		files = append(files, fileInfo{name, int64(len(data)), sum(data)})
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 
-	asked, err := json.Marshal(map[string]any{"manifest": json.RawMessage(sent.encode()), "files": files, "check": check})
+	asked, err := json.Marshal(map[string]any{"manifest": json.RawMessage(sent.encode()), "files": files, "check": check, "base": p.Version})
 	if err != nil {
 		return err
 	}
@@ -276,36 +519,65 @@ func publish(c *client, dirs []string, check bool, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "Published %s\n%s/%s\n", done.Manifest.ref(), c.url, done.Manifest.Name)
 
-	p.Version, p.Parent = done.Manifest.Version, done.Manifest.Parent
-	if p.Changed != "" {
-		p.Changed = ""
-		fmt.Fprintf(out, "Cleared changed in %s, ready for the next version.\n", projectFile)
+	if readme {
+		fmt.Fprintln(out, "Only README.md changed: the shape and the parts are those of the version before.")
 	}
+	p.Version, p.Parent = done.Manifest.Version, done.Manifest.Parent
 	return p.write(dir)
 }
 
-// pulledFrom reports which package a folder was added as, as owner/name@3,
-// when the nearest gabe.json above it lists that folder as one of its parts.
-func pulledFrom(dir string) string {
-	full, err := filepath.Abs(dir)
+// upToDate refuses a publish made without seeing what the team has published:
+// a newer version of this package, or a changed README on a project it is a
+// part of. That README is fetched and its changes shown, so the same change
+// refuses only once.
+func upToDate(c *client, dir string, p project) error {
+	found, changes, err := c.newer(p.Name, p.Version)
 	if err != nil {
-		return ""
+		return err
 	}
-	for root := filepath.Dir(full); root != filepath.Dir(root); root = filepath.Dir(root) {
-		above, exists, err := readProject(root)
-		if !exists && err == nil {
+	switch latest := found.Manifest.Version; {
+	case latest > p.Version && p.Version == 0:
+		return fmt.Errorf("%s already exists, at version %d%s. To carry it on, start from it: gabe pull %s", p.Name, latest, by(found), p.Name)
+	case latest > p.Version:
+		return fmt.Errorf("%s is at version %d%s, and this folder started from version %d.\n%sTake in what changed, set version to %d in %s, and publish again",
+			p.Name, latest, by(found), p.Version, changesText(changes), latest, projectFile)
+	}
+	var said strings.Builder
+	roots := projectsAbove(dir)
+	for i := len(roots) - 1; i >= 0; i-- {
+		above, _, _ := readProject(roots[i])
+		if above.Name == "" || above.Version == 0 {
 			continue
 		}
-		inside, err := filepath.Rel(filepath.Join(root, above.folder()), full)
-		if err != nil {
-			return ""
+		if _, changes, err := c.newer(above.Name, above.Version); err != nil {
+			return err
+		} else if len(changes) == 0 {
+			continue
 		}
-		for _, placed := range above.Parts {
-			if strings.HasPrefix(placed.Part, filepath.ToSlash(inside)+"@") {
-				return placed.Part
-			}
+		if _, err := refresh(c, roots[i], false, &said); err != nil {
+			return err
 		}
-		return ""
 	}
-	return ""
+	if said.Len() > 0 {
+		return fmt.Errorf("not published, because the agreement this part belongs to has changed.\n%sThe copies above this folder are up to date now. Check this part against what changed, and publish again", said.String())
+	}
+	return nil
+}
+
+func projectName(dir string) string {
+	p, _, _ := readProject(dir)
+	return p.Name
+}
+
+// projectsAbove lists the folders of every project a folder is a part of,
+// nearest first.
+func projectsAbove(dir string) (roots []string) {
+	for {
+		root, _, part := projectAbove(dir)
+		if part == "" {
+			return roots
+		}
+		roots = append(roots, root)
+		dir = root
+	}
 }

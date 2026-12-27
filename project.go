@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,7 +18,7 @@ import (
 const (
 	defaultFolder = "parts"
 	projectFile   = "gabe.json"
-	projectFields = "It holds name, description, parts, parent, changed and folder; anything else belongs in README.md"
+	projectFields = "It holds name, description, parts, parent and folder; anything else belongs in README.md"
 )
 
 var notNameCharacters = regexp.MustCompile(`[^a-z0-9]+`)
@@ -38,7 +38,6 @@ type project struct {
 	Version     int         `json:"version,omitempty"`
 	Description string      `json:"description,omitempty"`
 	Parent      string      `json:"parent,omitempty"`
-	Changed     string      `json:"changed,omitempty"`
 	Folder      string      `json:"folder,omitempty"`
 	Parts       []placement `json:"parts,omitempty"`
 }
@@ -54,14 +53,21 @@ func (p project) ref() string {
 	return fmt.Sprintf("%s@%d", p.Name, p.Version)
 }
 
+// pin splits a placement's part into its name and version. A part that is
+// not published yet has no version, which reads as 0.
+func (placed placement) pin() (name string, version int) {
+	name, pin, _ := strings.Cut(placed.Part, "@")
+	version, _ = strconv.Atoi(pin)
+	return name, version
+}
+
 // pins lists each package the project places, once, with its version.
 func (p project) pins() (names []string, versions map[string]int, err error) {
 	versions = map[string]int{}
 	for _, placed := range p.Parts {
-		name, pin, found := strings.Cut(placed.Part, "@")
-		version, _ := strconv.Atoi(pin)
-		if _, err := packagePath(placed.Part); err != nil || !found || version < 1 {
-			return nil, nil, fmt.Errorf("%q in %s must look like owner/name@3", placed.Part, projectFile)
+		name, version := placed.pin()
+		if _, err := packagePath(placed.Part); err != nil || strings.HasSuffix(placed.Part, "@0") {
+			return nil, nil, fmt.Errorf("%q in %s must look like owner/name@3, or owner/name for a part not published yet", placed.Part, projectFile)
 		}
 		if placed.At != nil && len(placed.At) != 3 || placed.Rotate != nil && len(placed.Rotate) != 3 {
 			return nil, nil, fmt.Errorf("%s in %s: at and rotate are three numbers each", placed.Part, projectFile)
@@ -137,9 +143,6 @@ func (p project) encode() []byte {
 	if p.Parent != "" {
 		add("parent", text(p.Parent))
 	}
-	if p.Changed != "" {
-		add("changed", text(p.Changed))
-	}
 	if p.Folder != "" {
 		add("folder", text(p.Folder))
 	}
@@ -182,7 +185,11 @@ func initProject(c *client, names []string, out io.Writer) error {
 		return err
 	}
 	if p.Name != "" {
-		return fmt.Errorf("%s here already names %s", projectFile, p.Name)
+		if len(names) > 0 {
+			return fmt.Errorf("%s here already names %s", projectFile, p.Name)
+		}
+		fmt.Fprintf(out, "%s here already names %s, and was left as it is. Fill in its description, put part.step beside it, and gabe publish. gabe help explains every field.\n", projectFile, p.Name)
+		return nil
 	}
 	owner := c.owner()
 	if owner == "" {
@@ -214,35 +221,7 @@ func initProject(c *client, names []string, out io.Writer) error {
 	if guessed {
 		fmt.Fprintf(out, " The name comes from this folder; edit it, or next time: gabe init coffee-table")
 	}
-	fmt.Fprint(out, `
-
-A package is this folder:
-
-  gabe.json   name and description, and for an assembly the parts it places
-  part.step   the shape, in millimeters. Always published
-  README.md   optional: everything a reader of the shape cannot work out, such as
-              where its origin is, what it mates with, and which holes are threaded
-  source.py   optional: one file, any extension, that part.step was made from
-
-gabe.json takes these fields and no others:
-
-  name         owner/name, in lowercase letters, digits and single hyphens
-  description  what it is, in one line of up to 200 characters
-  parts        for an assembly: one entry for each place a part goes
-  changed      optional: what changed from the version before, up to 200 characters
-  parent       only on a copy of someone else's package: the original, as owner/name@3
-
-For an assembly, skip the source file. Add each part with gabe add, give its
-placement in gabe.json, and gabe build writes part.step:
-
-  { "part": "gabe/rc-wheel@1", "at": [110, 80, 42], "rotate": [0, 0, 180] }
-
-at is where the part's origin goes, in millimeters. rotate turns the part first,
-in degrees about its own X axis, then its own Y, then its own Z, exactly as
-build123d's Rot(x, y, z) does. Parts must be published before they can be placed.
-
-gabe publish --check lists everything that would stop it, without publishing.
-`)
+	fmt.Fprintln(out, "\nFill in its description, put part.step beside it, and gabe publish. gabe help explains every field.")
 	return nil
 }
 
@@ -250,7 +229,8 @@ gabe publish --check lists everything that would stop it, without publishing.
 type record struct {
 	Manifest project
 	Latest   int
-	Flag     string
+	By       string
+	PartOf   []string `json:"part_of"`
 	Files    []fileInfo
 }
 
@@ -280,20 +260,135 @@ func edited(dir string, published record) bool {
 	return false
 }
 
-type listed struct {
-	Name    string `json:"name"`
-	Version int    `json:"version"`
-	Placed  int    `json:"placed"`
-	OnDisk  int    `json:"on_disk,omitempty"`
-	Latest  int    `json:"latest,omitempty"`
-	Edited  bool   `json:"edited"`
-	Missing bool   `json:"missing"`
-	Flag    string `json:"flag,omitempty"`
-	Problem string `json:"problem,omitempty"`
+// latest is the newest version of a package, when it has been published.
+func (c *client) latest(name string) (found record, exists bool, err error) {
+	path, err := packagePath(name)
+	if err != nil {
+		return found, false, err
+	}
+	status, err := c.call("GET", path+".json", nil, &found)
+	if status == http.StatusNotFound {
+		return found, false, nil
+	}
+	return found, err == nil, err
 }
 
-func list(c *client, asJSON bool, out io.Writer) error {
-	p, _, err := readProject(".")
+func (c *client) readme(ref string) []byte {
+	path, err := packagePath(ref)
+	if err != nil {
+		return nil
+	}
+	_, data, _ := c.do("GET", c.url+path+"/README.md", nil, nil, 1<<20)
+	return data
+}
+
+// newer finds what was published after one version of a package: the newest
+// record, and how its README differs from the one that version had.
+func (c *client) newer(name string, have int) (found record, changes []string, err error) {
+	found, exists, err := c.latest(name)
+	if err != nil || !exists || found.Manifest.Version <= have {
+		return found, nil, err
+	}
+	var old []byte
+	if have > 0 {
+		old = c.readme(fmt.Sprintf("%s@%d", name, have))
+	}
+	return found, readmeChanges(old, c.readme(found.Manifest.ref())), nil
+}
+
+const maxChanges = 200
+
+// readmeChanges lists, in the order of the document, the lines that differ
+// between two READMEs: "-" for one that is gone and "+" for one that is new.
+func readmeChanges(old, new []byte) []string {
+	lines := func(text []byte) (kept []string) {
+		for _, line := range strings.Split(string(text), "\n") {
+			if line = strings.TrimSpace(line); line != "" {
+				kept = append(kept, line)
+			}
+		}
+		return kept
+	}
+	a, b := lines(old), lines(new)
+	if len(a)*len(b) > 4<<20 {
+		return []string{"README.md was rewritten; gabe show prints it"}
+	}
+	shared := make([][]int, len(a)+1)
+	for i := range shared {
+		shared[i] = make([]int, len(b)+1)
+	}
+	for i := len(a) - 1; i >= 0; i-- {
+		for j := len(b) - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				shared[i][j] = shared[i+1][j+1] + 1
+			} else {
+				shared[i][j] = max(shared[i+1][j], shared[i][j+1])
+			}
+		}
+	}
+	var changes []string
+	for i, j := 0, 0; i < len(a) || j < len(b); {
+		switch {
+		case i < len(a) && j < len(b) && a[i] == b[j]:
+			i, j = i+1, j+1
+		case j == len(b) || i < len(a) && shared[i+1][j] >= shared[i][j+1]:
+			changes = append(changes, "- "+a[i])
+			i++
+		default:
+			changes = append(changes, "+ "+b[j])
+			j++
+		}
+	}
+	if len(changes) > maxChanges {
+		changes = append(changes[:maxChanges], fmt.Sprintf("and %d more lines; gabe show prints the whole README", len(changes)-maxChanges))
+	}
+	return changes
+}
+
+func changesText(changes []string) string {
+	if len(changes) == 0 {
+		return ""
+	}
+	return "  README.md changed:\n    " + strings.Join(changes, "\n    ") + "\n"
+}
+
+func by(found record) string {
+	if found.By == "" {
+		return ""
+	}
+	return " by " + found.By
+}
+
+type listed struct {
+	Name    string   `json:"name"`
+	Version int      `json:"version,omitempty"`
+	Placed  int      `json:"placed,omitempty"`
+	OnDisk  int      `json:"on_disk,omitempty"`
+	Latest  int      `json:"latest,omitempty"`
+	By      string   `json:"by,omitempty"`
+	Edited  bool     `json:"edited,omitempty"`
+	Missing bool     `json:"missing,omitempty"`
+	Changes []string `json:"readme_changes,omitempty"`
+	Problem string   `json:"problem,omitempty"`
+}
+
+// list shows where this folder stands: its own package and the project above
+// it when either has moved on, then each part it places.
+// maxListed is how many changed README lines gabe list prints for a part.
+// The agreement above a folder prints whole; a neighbor's README is a glance.
+const maxListed = 8
+
+func list(c *client, dirs []string, asJSON bool, out io.Writer) error {
+	dir := "."
+	if len(dirs) == 1 {
+		dir = dirs[0]
+	} else if len(dirs) > 1 {
+		return errors.New("name one folder, as in: gabe list parts/gabe/rc-wheel")
+	}
+	p, exists, err := readProject(dir)
+	if err == nil && !exists && len(dirs) == 1 {
+		err = fmt.Errorf("no %s in %s", projectFile, dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -301,60 +396,116 @@ func list(c *client, asJSON bool, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	behind := []listed{}
+	lag := func(name string, have int) {
+		if found, changes, err := c.newer(name, have); err == nil && found.Manifest.Version > have && have > 0 {
+			behind = append(behind, listed{Name: name, Version: have, Latest: found.Manifest.Version, By: found.By, Changes: changes})
+		}
+	}
+	above := projectsAbove(dir)
+	for i := len(above) - 1; i >= 0; i-- {
+		if project, _, _ := readProject(above[i]); project.Name != "" {
+			lag(project.Name, project.Version)
+		}
+	}
+	if p.Name != "" {
+		lag(p.Name, p.Version)
+	}
 	rows := []listed{}
 	for _, name := range names {
 		row := listed{Name: name, Version: versions[name]}
 		for _, placed := range p.Parts {
-			if strings.HasPrefix(placed.Part, name+"@") {
+			if placedName, _ := placed.pin(); placedName == name {
 				row.Placed++
 			}
 		}
-		local, exists, err := readProject(p.dir(".", name))
+		local, exists, err := readProject(p.dir(dir, name))
 		row.Missing = !exists && err == nil
 		row.OnDisk = local.Version
-		if found, err := c.record(fmt.Sprintf("%s@%d", name, max(local.Version, 1))); err != nil {
+		have := max(row.Version, row.OnDisk)
+		found, published, err := c.latest(name)
+		switch {
+		case err != nil:
 			row.Problem = err.Error()
-		} else {
-			row.Latest, row.Flag = found.Latest, found.Flag
-			row.Edited = exists && edited(p.dir(".", name), found)
+		case published:
+			row.Latest = found.Manifest.Version
+			if row.Latest > have {
+				row.By = found.By
+				if have > 0 {
+					_, row.Changes, _ = c.newer(name, have)
+				}
+			}
+			if exists && local.Version > 0 {
+				if at, err := c.record(local.ref()); err == nil {
+					row.Edited = edited(p.dir(dir, name), at)
+				}
+			}
 		}
 		rows = append(rows, row)
 	}
 	if asJSON {
-		return json.NewEncoder(out).Encode(map[string]any{"folder": p.folder(), "parts": rows})
+		return json.NewEncoder(out).Encode(map[string]any{"folder": p.folder(), "behind": behind, "parts": rows})
 	}
-	if len(rows) == 0 {
+	for _, row := range behind {
+		who := ""
+		if row.By != "" {
+			who = " by " + row.By
+		}
+		fmt.Fprintf(out, "%s is now at version %d%s, and the copy here is version %d. Run gabe pull\n%s", row.Name, row.Latest, who, row.Version, changesText(row.Changes))
+	}
+	if len(rows) == 0 && len(behind) == 0 {
 		fmt.Fprintln(out, "No packages have been added here. Add one with: gabe add gabe/turbofan")
 		return nil
 	}
+	label := func(row listed) string {
+		if row.Version == 0 {
+			return row.Name
+		}
+		return fmt.Sprintf("%s@%d", row.Name, row.Version)
+	}
 	width := 0
 	for _, row := range rows {
-		width = max(width, len(fmt.Sprintf("%s@%d", row.Name, row.Version)))
+		width = max(width, len(label(row)))
 	}
 	for _, row := range rows {
 		var notes []string
+		who := ""
+		if row.By != "" {
+			who = " by " + row.By
+		}
 		if row.Placed > 1 {
 			notes = append(notes, fmt.Sprintf("placed %d times", row.Placed))
 		}
-		if row.Latest > row.Version {
-			notes = append(notes, fmt.Sprintf("newer: @%d", row.Latest))
+		switch {
+		case row.Version == 0 && row.Latest == 0 && row.Problem == "":
+			notes = append(notes, "not published yet")
+		case row.Version == 0 && row.Latest > row.OnDisk:
+			notes = append(notes, fmt.Sprintf("published: @%d%s, run gabe pull", row.Latest, who))
+		case row.Version == 0:
+			notes = append(notes, fmt.Sprintf("on disk: @%d", row.OnDisk))
+		case row.Latest > max(row.Version, row.OnDisk):
+			notes = append(notes, fmt.Sprintf("newer: @%d%s, gabe pull --latest takes it", row.Latest, who))
 		}
 		switch {
+		case row.Version == 0:
 		case row.Missing:
 			notes = append(notes, "not on disk: run gabe pull")
-		case row.OnDisk != row.Version:
+		case row.OnDisk < row.Version:
 			notes = append(notes, fmt.Sprintf("on disk: @%d, run gabe pull", row.OnDisk))
-		case row.Edited:
-			notes = append(notes, "edited")
+		case row.OnDisk > row.Version:
+			notes = append(notes, fmt.Sprintf("on disk: @%d, which the next gabe publish records", row.OnDisk))
 		}
-		if row.Flag != "" {
-			notes = append(notes, "flag: "+row.Flag)
+		if row.Edited {
+			notes = append(notes, "edited")
 		}
 		if row.Problem != "" {
 			notes = append(notes, "could not check: "+row.Problem)
 		}
-		line := fmt.Sprintf("%-*s  %s", width, fmt.Sprintf("%s@%d", row.Name, row.Version), strings.Join(notes, ", "))
-		fmt.Fprintln(out, strings.TrimRight(line, " "))
+		line := fmt.Sprintf("%-*s  %s", width, label(row), strings.Join(notes, ", "))
+		if shown := row.Changes; len(shown) > maxListed {
+			row.Changes = append(shown[:maxListed:maxListed], fmt.Sprintf("and %d more lines; gabe show %s prints its README", len(shown)-maxListed, row.Name))
+		}
+		fmt.Fprintf(out, "%s\n%s", strings.TrimRight(line, " "), changesText(row.Changes))
 	}
 	return nil
 }
@@ -365,8 +516,11 @@ func replaceable(c *client, dir string, force bool) error {
 		return nil
 	}
 	local, exists, err := readProject(dir)
+	if entries, _ := os.ReadDir(dir); err == nil && exists && local.Version == 0 && len(entries) == 1 {
+		return nil
+	}
 	if err != nil || !exists || local.Name == "" || local.Version == 0 {
-		return fmt.Errorf("%s was not put there by gabe. Move it, or use --force to replace it", dir)
+		return fmt.Errorf("%s holds work that is not published. Move it, or use --force to replace it", dir)
 	}
 	published, err := c.record(local.ref())
 	if err != nil {
@@ -388,12 +542,13 @@ func remove(c *client, names []string, force bool, out io.Writer) error {
 		return err
 	}
 	kept := slices.DeleteFunc(slices.Clone(p.Parts), func(placed placement) bool {
-		return strings.HasPrefix(placed.Part, name+"@")
+		placedName, _ := placed.pin()
+		return placedName == name
 	})
-	if len(kept) == len(p.Parts) {
+	dir := p.dir(".", name)
+	if _, err := os.Stat(dir); len(kept) == len(p.Parts) && err != nil {
 		return fmt.Errorf("%s is not in %s. gabe list shows what is", name, projectFile)
 	}
-	dir := p.dir(".", name)
 	if err := replaceable(c, dir, force); err != nil {
 		return err
 	}
@@ -406,36 +561,5 @@ func remove(c *client, names []string, force bool, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "Removed %s\n", name)
-	return nil
-}
-
-func flag(c *client, words []string, clear bool, out io.Writer) error {
-	const example = "gabe flag gianna/coffee-table needs a wider base"
-	if len(words) == 0 {
-		return errors.New("name a package and say what others should know, as in: " + example)
-	}
-	path, err := packagePath(words[0])
-	if err != nil {
-		return err
-	}
-	note := strings.Join(words[1:], " ")
-	switch {
-	case strings.Contains(words[0], "@"):
-		return errors.New("a flag is for the whole package, so leave the version off")
-	case clear && note != "":
-		return errors.New("--clear takes no sentence")
-	case !clear && note == "":
-		return errors.New("say it in a sentence, as in: " + example + ". To take the flag off: --clear")
-	case c.token == "":
-		return errors.New("not logged in. Run gabe login")
-	}
-	if _, err := c.call("POST", path+"/flag.json", url.Values{"note": {note}}, nil); err != nil {
-		return err
-	}
-	if clear {
-		fmt.Fprintf(out, "%s has no flag now.\n", words[0])
-	} else {
-		fmt.Fprintf(out, "%s is flagged: %s\n", words[0], note)
-	}
 	return nil
 }

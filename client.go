@@ -47,6 +47,9 @@ func (c *client) do(method, link string, headers map[string]string, body []byte,
 	if registry && c.token != "" {
 		request.Header.Set("Authorization", "Bearer "+c.token)
 	}
+	if agent := os.Getenv("GABE_AGENT"); registry && agent != "" {
+		request.Header.Set("Gabe-Agent", agent)
+	}
 	client := c.http
 	if !registry || limit > 1<<20 {
 		client = &http.Client{Timeout: 10 * time.Minute}

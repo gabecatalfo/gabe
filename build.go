@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,7 +26,9 @@ type stepRoot struct{ definition, shape int }
 
 // build writes part.step for the assembly in dir. It moves no geometry: each
 // part's file is copied in whole, and the assembly says where each one sits.
-func build(dir string, out io.Writer) error {
+// With draft set, a part that is not published yet is built in from its
+// folder, to check an assembly before publishing its parts.
+func build(dir string, draft bool, out io.Writer) error {
 	p, exists, err := readProject(dir)
 	if err != nil {
 		return err
@@ -43,6 +46,7 @@ func build(dir string, out io.Writer) error {
 
 	files := map[string]*stepFile{}
 	offsets := map[string]int{}
+	refs := map[string]string{}
 	for _, name := range names {
 		local, exists, err := readProject(p.dir(dir, name))
 		path := filepath.Join(p.dir(dir, name), "part.step")
@@ -50,18 +54,23 @@ func build(dir string, out io.Writer) error {
 		switch {
 		case err != nil:
 			return err
+		case versions[name] == 0 && local.Version == 0 && draft && readErr == nil:
+			fmt.Fprintf(out, "Built in %s from its folder. It is not published yet, so gabe publish leaves it out until it is\n", name)
+		case versions[name] == 0 && local.Version == 0:
+			fmt.Fprintf(out, "Left out %s, which is not published yet\n", name)
+			continue
 		case !exists || errors.Is(readErr, os.ErrNotExist):
 			return fmt.Errorf("%s is not on disk. Run gabe pull", filepath.ToSlash(path))
 		case readErr != nil:
 			return readErr
-		case local.Version != versions[name]:
+		case local.Version < versions[name]:
 			return fmt.Errorf("%s lists %s@%d, but version %d is on disk. Run gabe pull", projectFile, name, versions[name], local.Version)
 		}
 		parsed, err := parseStep(string(text))
 		if err != nil {
 			return fmt.Errorf("%s: %w", filepath.ToSlash(path), err)
 		}
-		files[name] = parsed
+		files[name], refs[name] = parsed, local.ref()
 	}
 	w := &stepWriter{}
 	context := w.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
@@ -89,19 +98,24 @@ func build(dir string, out io.Writer) error {
 	shape := w.add("SHAPE_REPRESENTATION('',(%s),#%d)", strings.Join(items, ","), units)
 	w.add("SHAPE_DEFINITION_REPRESENTATION(#%d,#%d)", w.add("PRODUCT_DEFINITION_SHAPE('','',#%d)", definition), shape)
 
+	names = slices.DeleteFunc(names, func(name string) bool { return files[name] == nil })
+	schema := "'AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'"
 	for _, name := range names {
-		offsets[name] = w.next
+		offsets[name], schema = w.next, files[name].schema
 		w.next += files[name].last
 	}
 	count := 0
 	for i, placed := range p.Parts {
-		name, _, _ := strings.Cut(placed.Part, "@")
+		name, _ := placed.pin()
+		if files[name] == nil {
+			continue
+		}
 		for _, root := range files[name].roots {
 			count++
 			moved := w.add("ITEM_DEFINED_TRANSFORMATION('','',#%d,#%d)", origin, seats[i])
 			link := w.add("( REPRESENTATION_RELATIONSHIP('','',#%d,#%d) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#%d) "+
 				"SHAPE_REPRESENTATION_RELATIONSHIP() )", root.shape+offsets[name], shape, moved)
-			use := w.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('%d',%s,'',#%d,#%d,$)", count, stepString(placed.Part),
+			use := w.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('%d',%s,'',#%d,#%d,$)", count, stepString(refs[name]),
 				definition, root.definition+offsets[name])
 			w.add("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#%d,#%d)", link,
 				w.add("PRODUCT_DEFINITION_SHAPE('Placement','Placement of an item',#%d)", use))
@@ -111,7 +125,7 @@ func build(dir string, out io.Writer) error {
 	var text strings.Builder
 	fmt.Fprintf(&text, "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('gabe build'),'2;1');\n"+
 		"FILE_NAME(%s,'',(''),(''),'gabe %s','gabe','');\nFILE_SCHEMA((%s));\nENDSEC;\nDATA;\n",
-		stepString(p.Name), version, files[names[0]].schema)
+		stepString(p.Name), version, schema)
 	text.WriteString(w.text.String())
 	for _, name := range names {
 		for _, id := range files[name].ids {
