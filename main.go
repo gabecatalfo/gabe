@@ -1,0 +1,93 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+)
+
+const version = "0.0.7"
+
+const usage = `gabe: the package registry for physical objects
+
+  gabe search <words>        find packages
+  gabe show <owner/name>     print one package, or owner/name@3 for a version
+  gabe add <owner/name>      copy a package into parts/, or owner/name@3
+  gabe list                  what was added here, and what is newer, edited or outdated
+  gabe remove <owner/name>   delete an added package (--force if it was edited)
+
+  gabe init                  write a starter manifest.json here
+  gabe publish [folder]      upload a folder as a new version (default: here)
+  gabe publish --check       say whether it would be accepted, without publishing
+  gabe outdated <owner/name> <why>   label your package outdated (--undo takes it off)
+
+  gabe login                 sign in, to publish
+  gabe logout                end this machine's login
+  gabe whoami                print the owner this machine is logged in as
+  gabe --version             print this version
+
+search, show and list print JSON with --json.
+`
+
+func main() {
+	args := os.Args[1:]
+	flags := map[string]bool{}
+	args = slices.DeleteFunc(args, func(arg string) bool {
+		known := slices.Contains([]string{"--json", "--check", "--force", "--undo"}, arg)
+		flags[arg] = flags[arg] || known
+		return known
+	})
+	for _, arg := range args[min(1, len(args)):] {
+		if arg == "--help" || arg == "-h" {
+			fmt.Print(usage)
+			return
+		}
+		if strings.HasPrefix(arg, "-") && args[0] != "outdated" {
+			fmt.Fprintf(os.Stderr, "gabe: there is no option %s. Run gabe help for the list\n", arg)
+			os.Exit(2)
+		}
+	}
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	var err error
+	switch command, rest := args[0], args[1:]; command {
+	case "search":
+		err = search(newClient(), rest, flags["--json"], os.Stdout)
+	case "show":
+		err = show(newClient(), rest, flags["--json"], os.Stdout)
+	case "add":
+		err = add(newClient(), rest, os.Stdout)
+	case "list":
+		err = list(newClient(), flags["--json"], os.Stdout)
+	case "remove":
+		err = remove(rest, flags["--force"], os.Stdout)
+	case "init":
+		err = initManifest(newClient(), os.Stdout)
+	case "publish":
+		err = publish(newClient(), rest, flags["--check"], os.Stdout)
+	case "outdated":
+		err = outdated(newClient(), rest, flags["--undo"], os.Stdout)
+	case "login":
+		info, _ := os.Stdout.Stat()
+		watched := info != nil && info.Mode()&os.ModeCharDevice != 0
+		err = login(newClient(), watched, os.Stdin, os.Stdout)
+	case "logout":
+		err = logout(newClient(), os.Stdout)
+	case "whoami":
+		err = whoami(newClient(), os.Stdout)
+	case "version", "--version", "-v":
+		fmt.Println(version)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gabe:", err)
+		os.Exit(1)
+	}
+}
