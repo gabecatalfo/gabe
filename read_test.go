@@ -54,7 +54,8 @@ func TestSearchAndShow(t *testing.T) {
 			t.Errorf("show %q should fail", name)
 		}
 	}
-	if err := search(newClient(), nil, false, &out); err == nil {
-		t.Error("an empty search should fail")
+	out.Reset()
+	if err := search(newClient(), nil, false, &out); err != nil || out.String() != "found \n" {
+		t.Errorf("a search with no words should ask for the newest packages: %q, %v", out.String(), err)
 	}
 }

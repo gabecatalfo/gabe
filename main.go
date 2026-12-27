@@ -7,11 +7,12 @@ import (
 	"strings"
 )
 
-const version = "0.0.8"
+const version = "0.0.9"
 
 const usage = `gabe: the package registry for physical objects
 
   gabe search <words>        find packages
+  gabe search                the newest packages, with when each was published
   gabe show <owner/name>     print one package, or owner/name@3 for a version
 
   gabe add <owner/name>      put a package in this project: it goes in parts/ with the
@@ -20,7 +21,7 @@ const usage = `gabe: the package registry for physical objects
   gabe remove <owner/name>   take a package out of gabe.json and delete its folder
   gabe list                  the parts here, and what is newer, edited or flagged
 
-  gabe init                  write a starter gabe.json here, and say what a package holds
+  gabe init [name]           write a starter gabe.json here, and explain every field in it
   gabe build [folder]        stitch the parts gabe.json places into one part.step
   gabe publish [folder]      upload a folder as a new version (default: here)
   gabe publish --check       say whether it would be accepted, without publishing
@@ -73,7 +74,7 @@ func main() {
 	case "remove":
 		err = remove(newClient(), rest, flags["--force"], os.Stdout)
 	case "init":
-		err = initProject(newClient(), os.Stdout)
+		err = initProject(newClient(), rest, os.Stdout)
 	case "build":
 		dir := "."
 		if len(rest) > 0 {

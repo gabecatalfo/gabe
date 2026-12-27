@@ -10,7 +10,7 @@ import (
 
 func search(c *client, words []string, asJSON bool, out io.Writer) error {
 	if len(words) == 0 {
-		return errors.New("say what to search for, as in: gabe search turbofan")
+		return c.read("/search", "", asJSON, out)
 	}
 	return c.read("/search", "?q="+url.QueryEscape(strings.Join(words, " ")), asJSON, out)
 }

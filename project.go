@@ -176,7 +176,7 @@ func whoami(c *client, out io.Writer) error {
 	return nil
 }
 
-func initProject(c *client, out io.Writer) error {
+func initProject(c *client, names []string, out io.Writer) error {
 	p, _, err := readProject(".")
 	if err != nil {
 		return err
@@ -192,7 +192,17 @@ func initProject(c *client, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	part := strings.Trim(notNameCharacters.ReplaceAllString(strings.ToLower(filepath.Base(here)), "-"), "-")
+	part, guessed := filepath.Base(here), true
+	if len(names) == 1 {
+		_, part, _ = strings.Cut(names[0], "/")
+		if part == "" {
+			part = names[0]
+		}
+		guessed = false
+	} else if len(names) > 1 {
+		return errors.New("give one name, as in: gabe init coffee-table")
+	}
+	part = strings.Trim(notNameCharacters.ReplaceAllString(strings.ToLower(part), "-"), "-")
 	if part == "" || part[0] < 'a' {
 		part = "part"
 	}
@@ -200,26 +210,39 @@ func initProject(c *client, out io.Writer) error {
 	if err := p.write("."); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, `Wrote %s for %s. Fill in description: what it is, in one line of up to 200 characters.
+	fmt.Fprintf(out, "Wrote %s for %s.", projectFile, p.Name)
+	if guessed {
+		fmt.Fprintf(out, " The name comes from this folder; edit it, or next time: gabe init coffee-table")
+	}
+	fmt.Fprint(out, `
 
 A package is this folder:
 
   gabe.json   name and description, and for an assembly the parts it places
   part.step   the shape, in millimeters. Always published
   README.md   optional: everything a reader of the shape cannot work out, such as
-              what it mates with, which holes are threaded, and what to print it in
+              where its origin is, what it mates with, and which holes are threaded
   source.py   optional: one file, any extension, that part.step was made from
+
+gabe.json takes these fields and no others:
+
+  name         owner/name, in lowercase letters, digits and single hyphens
+  description  what it is, in one line of up to 200 characters
+  parts        for an assembly: one entry for each place a part goes
+  changed      optional: what changed from the version before, up to 200 characters
+  parent       only on a copy of someone else's package: the original, as owner/name@3
 
 For an assembly, skip the source file. Add each part with gabe add, give its
 placement in gabe.json, and gabe build writes part.step:
 
   { "part": "gabe/rc-wheel@1", "at": [110, 80, 42], "rotate": [0, 0, 180] }
 
-at is the part's origin in millimeters. rotate is degrees about X, then Y, then Z.
-List a part once for each place it goes.
+at is where the part's origin goes, in millimeters. rotate turns the part first,
+in degrees about its own X axis, then its own Y, then its own Z, exactly as
+build123d's Rot(x, y, z) does. Parts must be published before they can be placed.
 
-gabe publish --check says whether it is ready, without publishing.
-`, projectFile, p.Name)
+gabe publish --check lists everything that would stop it, without publishing.
+`)
 	return nil
 }
 

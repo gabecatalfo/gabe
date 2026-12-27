@@ -14,13 +14,13 @@ pip install gabe
 
 | Command | Does | Login |
 |---|---|---|
-| `gabe search turbofan` | Find packages | No |
+| `gabe search turbofan` | Find packages. With no words, list the newest, with when each was published | No |
 | `gabe show gabe/turbofan` | Print one package and its README, or `gabe/turbofan@1` for a version | No |
 | `gabe add gabe/turbofan` | Put a package in this project: its files go in `parts/`, with the packages it is made of, and it is listed in `gabe.json` | No |
 | `gabe pull` | Fetch the parts a `gabe.json` lists, here or in `gabe pull some/folder` | No |
 | `gabe remove gabe/turbofan` | Take a package out of `gabe.json` and delete its folder | No |
 | `gabe list` | The parts here, and which are newer upstream, edited, or flagged | No |
-| `gabe init` | Write a starter `gabe.json` in this folder | No |
+| `gabe init coffee-table` | Write a starter `gabe.json` in this folder and explain every field. With no name, the folder's name is used | No |
 | `gabe build` | Stitch the parts `gabe.json` places into one `part.step` | No |
 | `gabe publish` | Upload this folder as a new version, or `gabe publish some/folder` | Yes |
 | `gabe publish --check` | Say whether it would be accepted, without publishing | Yes |
@@ -60,7 +60,7 @@ A package is a folder named `owner/name`, such as `gianna/coffee-table`. One imm
 
 That is the whole of `gabe.json` for a single part. It holds only what the shape can't say, and anything longer goes in the README.
 
-Versions are whole numbers assigned by the server. Every version after the first says what changed in one sentence. After publishing, `gabe` writes the new version into `gabe.json` and clears `changed` for next time.
+Versions are whole numbers assigned by the server. `changed` is optional: one sentence on what is different from the version before. After publishing, `gabe` writes the new version into `gabe.json` and clears `changed` for next time.
 
 `parent` appears only on a fork, and is never written by hand. When a package started as someone else's, as when `alex/coffee-table` was made from `gianna/coffee-table@1`, the parent records the original.
 
@@ -84,7 +84,7 @@ An assembly is a package whose `gabe.json` places other packages. It has no sour
 
 - **`part`** is a package at one version.
 - **`at`** is where the part's origin goes, in millimeters.
-- **`rotate`** turns the part first, in degrees about X, then Y, then Z.
+- **`rotate`** turns the part first, in degrees about its own X axis, then its own Y, then its own Z, as build123d's `Rot(x, y, z)` does.
 - **List a part once for each place it goes.** A project holds one version of a package.
 
 Each part keeps the same shape of folder, so assemblies nest:
@@ -113,9 +113,9 @@ A change climbs the same way, one owner at a time. When tire 2 is published, `ga
 
 ## Publishing
 
-To publish your own design, run `gabe init`, fill in the description, put `part.step` beside it and run `gabe publish`. A new version of a package you already published needs `changed`.
+To publish your own design, run `gabe init`, fill in the description, put `part.step` beside it and run `gabe publish`.
 
-To publish your edit of someone else's part, change `name` in its `gabe.json` to your own `owner/name`, set `changed`, and run `gabe publish parts/gianna/coffee-table`. The original becomes its parent.
+To publish your edit of someone else's part, change `name` in its `gabe.json` to your own `owner/name` and run `gabe publish parts/gianna/coffee-table`. The original becomes its parent.
 
 The registry publishes its own packages under `gabe/`, such as `gabe/turbofan`.
 

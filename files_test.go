@@ -282,14 +282,18 @@ func TestProject(t *testing.T) {
 	os.Mkdir("My Bracket 2", 0o755)
 	os.Chdir("My Bracket 2")
 	t.Setenv("GABE_TOKEN", "")
-	if got := say(func() error { return initProject(newClient(), &out) }); !strings.HasPrefix(got, "Wrote gabe.json for your-name/my-bracket-2.") {
+	if got := say(func() error { return initProject(newClient(), nil, &out) }); !strings.HasPrefix(got, "Wrote gabe.json for your-name/my-bracket-2. The name comes from this folder") {
 		t.Errorf("init: %q", got)
 	}
 	if got := read("gabe.json"); got != "{\n  \"name\": \"your-name/my-bracket-2\",\n  \"description\": \"\"\n}\n" {
 		t.Errorf("starter gabe.json: %q", got)
 	}
-	if err := initProject(newClient(), &out); err == nil {
+	if err := initProject(newClient(), nil, &out); err == nil {
 		t.Error("init twice should fail")
+	}
+	os.Remove("gabe.json")
+	if got := say(func() error { return initProject(newClient(), []string{"Wheel Hub"}, &out) }); !strings.HasPrefix(got, "Wrote gabe.json for your-name/wheel-hub.\n") {
+		t.Errorf("init with a name: %q", got)
 	}
 	write("gabe.json", `{"folder": "../outside"}`)
 	if err := add(c, []string{"alex/tire"}, false, &out); err == nil {
